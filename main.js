@@ -11,8 +11,11 @@ const Json2iob = require('json2iob');
 const quc = require('./lib/quc');
 const api = require('./lib/api');
 const china = require('./lib/china');
+const rooms = require('./lib/rooms');
 
 const REGIONS = ['na1', 'eu1', 'ap1'];
+// Room cleaning: how long to wait for a fresh map.
+const MAP_WAIT_MS = 20000;
 // v1 codes that mean the session is no longer accepted and a fresh login is required.
 const AUTH_FAILURE_CODES = [100003];
 
@@ -37,6 +40,9 @@ class Botslab360 extends utils.Adapter {
     this.pushBuffer = Buffer.alloc(0);
     this.pushReconnectTimeout = null;
     this.unloaded = false;
+    this.mapWaiters = {};
+    this.roomBusy = {};
+    this.mapProblem = {};
     this.json2iob = new Json2iob(this);
     this.requestClient = axios.create();
   }
@@ -469,6 +475,115 @@ class Botslab360 extends utils.Adapter {
         });
       }
       this.json2iob.parse(id + '.general', device, { forceIndex: true, channelName: 'Device information' });
+      await this.ensureRoomObjects(id);
+    }
+  }
+
+  async ensureRoomObjects(id) {
+    await this.setObjectNotExistsAsync(id + '.rooms', { type: 'channel', common: { name: 'Rooms' }, native: {} });
+    const objects = {
+      'remote.cleanRooms': { name: 'Clean rooms (ids or names, comma separated)', role: 'text', write: true },
+      'rooms.list': { name: 'Rooms of the current map (JSON)', role: 'json', write: false },
+      'rooms.lastResult': { name: 'Result of the last room cleaning request', role: 'text', write: false },
+    };
+    for (const [key, common] of Object.entries(objects)) {
+      await this.setObjectNotExistsAsync(id + '.' + key, {
+        type: 'state',
+        common: { ...common, type: 'string', read: true, def: '' },
+        native: {},
+      });
+    }
+  }
+
+  // List the rooms of every map that arrives and hand it to a waiting room request.
+  // A map is never stored for later: sending old room definitions would overwrite newer ones.
+  async handleMap(sn, body) {
+    let found = rooms.findMap(body);
+    if (found && found.url) {
+      try {
+        const res = await this.requestClient({ method: 'get', url: found.url, timeout: 15000 });
+        found = rooms.findMap(res.data);
+      } catch (error) {
+        this.mapProblem[sn] = 'Karten-Download fehlgeschlagen';
+        throw error;
+      }
+      if (!found || !found.mapInfo) {
+        this.mapProblem[sn] = 'heruntergeladene Karte ohne Raeume oder ohne cleanId';
+        return;
+      }
+    }
+    if (!found || !found.mapInfo) {
+      if (rooms.hasSmartArea(body)) {
+        this.mapProblem[sn] = 'Karte mit Raeumen empfangen, aber ohne cleanId';
+      }
+      return;
+    }
+    if (!this.deviceArray.includes(sn)) {
+      return;
+    }
+    await this.setStateAsync(sn + '.rooms.list', JSON.stringify(rooms.listRooms(found.mapInfo)), true);
+    if (this.mapWaiters[sn]) {
+      this.mapWaiters[sn](found.mapInfo);
+    }
+  }
+
+  // Request the map and wait for it on the push socket. null if none arrives in time.
+  async requestFreshMap(sn) {
+    let timer;
+    delete this.mapProblem[sn];
+    const waiter = new Promise((resolve) => {
+      this.mapWaiters[sn] = resolve;
+      timer = setTimeout(() => resolve(null), MAP_WAIT_MS);
+    });
+    try {
+      await this.sendCommandChina(sn, '30000', false);
+      return await waiter;
+    } finally {
+      clearTimeout(timer);
+      delete this.mapWaiters[sn];
+    }
+  }
+
+  async cleanRooms(sn, input) {
+    const report = async (text, failed) => {
+      if (failed) {
+        this.log.error(`Room cleaning ${sn}: ${text}`);
+      }
+      await this.setStateAsync(sn + '.rooms.lastResult', `${new Date().toISOString()} ${text}`, true);
+    };
+    if (this.roomBusy[sn]) {
+      await report('abgelehnt: vorheriger Raumstart laeuft noch', true);
+      return;
+    }
+    this.roomBusy[sn] = true;
+    try {
+      const mapInfo = await this.requestFreshMap(sn);
+      if (!mapInfo) {
+        await report(`abgebrochen, nichts gesendet: ${this.mapProblem[sn] || 'in 20 s keine Karte empfangen'}`, true);
+        return;
+      }
+      const ids = rooms.resolveRooms(input, rooms.listRooms(mapInfo));
+      const request = {
+        sn,
+        cleanId: mapInfo.cleanId,
+        areaSetting: rooms.buildAreaSetting(mapInfo, ids),
+        debug: (m) => this.log.debug(m),
+      };
+      let res = await rooms.postRoomCleaning(this.requestClient, { ...request, session: this.session });
+      if (china.isSessionExpired(res.errno)) {
+        await this.handleAuthFailure(async () => {
+          res = await rooms.postRoomCleaning(this.requestClient, { ...request, session: this.session });
+        });
+      }
+      if (res.errno !== 0) {
+        await report(`fehlgeschlagen: errno ${res.errno}${res.errmsg ? ' ' + res.errmsg : ''}`, true);
+        return;
+      }
+      await report(`gesendet: Raeume ${ids.join(',')}`, false);
+    } catch (error) {
+      await report(`abgebrochen: ${error instanceof Error ? error.message : String(error)}`, true);
+    } finally {
+      this.roomBusy[sn] = false;
     }
   }
 
@@ -612,6 +727,7 @@ class Botslab360 extends utils.Adapter {
           const decoded = china.decodePush(frame.toString('latin1'), pushKey);
           if (decoded) {
             this.json2iob.parse(decoded.sn + '.status', decoded.status, { forceIndex: true, channelName: 'Status of the device' });
+            this.handleMap(decoded.sn, decoded.body).catch((error) => this.log.error(`Could not process room map: ${error.message}`));
           }
         }
       } catch (error) {
@@ -689,6 +805,10 @@ class Botslab360 extends utils.Adapter {
     }
 
     if (this.isChina) {
+      if (id.endsWith('.remote.cleanRooms')) {
+        await this.cleanRooms(deviceId, state.val);
+        return;
+      }
       // China remote states are boolean buttons keyed by the command name.
       await this.sendCommandChina(deviceId, command, false);
       return;

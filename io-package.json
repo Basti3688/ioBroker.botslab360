@@ -1,7 +1,7 @@
 {
   "common": {
     "name": "botslab360",
-    "version": "0.3.1",
+    "version": "0.3.2",
     "news": {
       "0.3.1": {
         "en": "Fix the China (360Robot) session mint and recognize the expired-session error so login and device polling work",
