@@ -14,8 +14,15 @@ const china = require('./lib/china');
 const rooms = require('./lib/rooms');
 
 const REGIONS = ['na1', 'eu1', 'ap1'];
-// Room cleaning: how long to wait for a fresh map.
-const MAP_WAIT_MS = 20000;
+// Room cleaning: how long to wait for a fresh map, and how often to ask again meanwhile
+// (a docked robot may answer the first request late or not at all).
+const MAP_WAIT_MS = 45000;
+const MAP_RESEND_MS = 12000;
+// Push socket: a connection that held this long was healthy, so its loss starts a new count.
+const PUSH_STABLE_MS = 60000;
+// Consecutive push failures before they are reported as an error, and how often afterwards.
+const PUSH_ERROR_AFTER = 3;
+const PUSH_ERROR_EVERY = 30;
 // v1 codes that mean the session is no longer accepted and a fresh login is required.
 const AUTH_FAILURE_CODES = [100003];
 
@@ -43,6 +50,10 @@ class Botslab360 extends utils.Adapter {
     this.mapWaiters = {};
     this.roomBusy = {};
     this.mapProblem = {};
+    this.mapWaitMs = MAP_WAIT_MS;
+    this.mapResendMs = MAP_RESEND_MS;
+    this.pushConnectedAt = 0;
+    this.pushFailures = 0;
     this.json2iob = new Json2iob(this);
     this.requestClient = axios.create();
   }
@@ -528,19 +539,36 @@ class Botslab360 extends utils.Adapter {
   }
 
   // Request the map and wait for it on the push socket. null if none arrives in time.
+  // The request (read only) is repeated while waiting; the first map that arrives wins.
   async requestFreshMap(sn) {
     let timer;
+    let resend;
     delete this.mapProblem[sn];
     const waiter = new Promise((resolve) => {
       this.mapWaiters[sn] = resolve;
-      timer = setTimeout(() => resolve(null), MAP_WAIT_MS);
+      timer = setTimeout(() => resolve(null), this.mapWaitMs);
     });
     try {
-      await this.sendCommandChina(sn, '30000', false);
+      resend = setInterval(() => this.repeatMapRequest(sn), this.mapResendMs);
+      // Not awaited: only the waiter and its timeout decide how long we wait, so a hanging
+      // request can never start the cleaning minutes later.
+      this.sendCommandChina(sn, '30000', false).catch((error) => this.log.debug(`Map request failed: ${error.message}`));
       return await waiter;
     } finally {
       clearTimeout(timer);
+      clearInterval(resend);
       delete this.mapWaiters[sn];
+    }
+  }
+
+  // A repeated map request stays quiet and never triggers a new login (that would rebuild
+  // the push socket we are waiting on); the first request has already done both.
+  async repeatMapRequest(sn) {
+    try {
+      const { infoType, data } = china.buildCommand('30000');
+      await china.sendCommand(this.requestClient, { session: this.session, sn, infoType, data, debug: (m) => this.log.debug(m) });
+    } catch (error) {
+      this.log.debug(`Repeated map request failed: ${error.message}`);
     }
   }
 
@@ -558,8 +586,11 @@ class Botslab360 extends utils.Adapter {
     this.roomBusy[sn] = true;
     try {
       const mapInfo = await this.requestFreshMap(sn);
+      if (this.unloaded) {
+        return;
+      }
       if (!mapInfo) {
-        await report(`abgebrochen, nichts gesendet: ${this.mapProblem[sn] || 'in 20 s keine Karte empfangen'}`, true);
+        await report(`abgebrochen, nichts gesendet: ${this.mapProblem[sn] || `in ${Math.round(this.mapWaitMs / 1000)} s keine Karte empfangen`}`, true);
         return;
       }
       const ids = rooms.resolveRooms(input, rooms.listRooms(mapInfo));
@@ -657,10 +688,12 @@ class Botslab360 extends utils.Adapter {
     const client = new net.Socket();
     this.pushClient = client;
     this.pushBuffer = Buffer.alloc(0);
+    this.pushConnectedAt = 0;
     client.connect(china.PUSH_PORT, china.PUSH_HOST);
 
     client.on('connect', () => {
       this.log.debug('China push connected');
+      this.pushConnectedAt = Date.now();
       const activeSid = this.session && this.session.sid;
       if (this.unloaded || !activeSid) {
         if (!activeSid) {
@@ -687,15 +720,33 @@ class Botslab360 extends utils.Adapter {
 
     client.on('close', () => {
       this.log.debug('China push closed');
+      // A healthy connection that ends without an error also starts a new count.
+      if (this.pushConnectedAt && Date.now() - this.pushConnectedAt >= PUSH_STABLE_MS) {
+        this.pushFailures = 0;
+      }
       this.pushPingInterval && clearInterval(this.pushPingInterval);
       this.pushPingInterval = null;
       this.pushBuffer = Buffer.alloc(0);
       this.schedulePushReconnect();
     });
 
-    client.on('error', (error) => {
-      this.log.error(`China push error: ${error.message}`);
-    });
+    client.on('error', (error) => this.reportPushError(error));
+  }
+
+  // The server drops the long lived connection now and then and the reconnect fixes it,
+  // so only repeated failures in a row are worth an error.
+  reportPushError(error) {
+    if (this.pushConnectedAt && Date.now() - this.pushConnectedAt >= PUSH_STABLE_MS) {
+      this.pushFailures = 0;
+    }
+    this.pushConnectedAt = 0;
+    this.pushFailures++;
+    const text = `China push error: ${error.message} (${this.pushFailures} in a row)`;
+    if (this.pushFailures === PUSH_ERROR_AFTER || this.pushFailures % PUSH_ERROR_EVERY === 0) {
+      this.log.error(text);
+    } else {
+      this.log.debug(text);
+    }
   }
 
   // Extract every complete frame currently buffered, ack each and publish the decoded state.
@@ -765,6 +816,8 @@ class Botslab360 extends utils.Adapter {
   async onUnload(callback) {
     try {
       this.unloaded = true;
+      // End waiting room requests (clears their timers); cleanRooms then sends nothing.
+      Object.values(this.mapWaiters).forEach((resolve) => resolve(null));
       this.setState('info.connection', false, true);
       this.updateInterval && clearInterval(this.updateInterval);
       this.refreshTokenInterval && clearInterval(this.refreshTokenInterval);

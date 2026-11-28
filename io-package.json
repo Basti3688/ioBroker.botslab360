@@ -1,8 +1,12 @@
 {
   "common": {
     "name": "botslab360",
-    "version": "0.3.2",
+    "version": "0.3.3",
     "news": {
+      "0.3.3": {
+        "en": "China: room cleaning waits longer for the map and asks again meanwhile; single push connection drops are no longer logged as errors",
+        "de": "China: Raumreinigung wartet länger auf die Karte und fragt zwischendurch erneut; einzelne Verbindungsabbrüche stehen nicht mehr als Fehler im Log"
+      },
       "0.3.1": {
         "en": "Fix the China (360Robot) session mint and recognize the expired-session error so login and device polling work",
         "de": "China-Login (360Robot) korrigiert (Session-Mint) und abgelaufene Sitzung erkannt, damit Anmeldung und Geräteabfrage funktionieren"
