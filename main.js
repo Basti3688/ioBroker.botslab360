@@ -33,6 +33,8 @@ const RESUME_RETRY_MAX_MS = 15 * 60000;
 const RESUME_UNCLEAR_LIMIT = 30;
 // Other errnos of the sid mint may be temporary; only repeated ones lead to the password login.
 const RESUME_REJECT_LIMIT = 3;
+// Pause for automatic password logins after the server refused the sid of a fresh one.
+const PASSWORD_PAUSE_MS = 6 * 60 * 60000;
 // Login errno for a wrong or expired captcha code.
 const ERRNO_CAPTCHA_WRONG = 5011;
 // v1 codes that mean the session is no longer accepted and a fresh login is required.
@@ -63,6 +65,8 @@ class Botslab360 extends utils.Adapter {
     this.resumeUnclear = 0;
     this.resumeRejected = 0;
     this.authPromise = null;
+    this.mintRefused = false;
+    this.passwordPausedUntil = 0;
     this.pushClient = null;
     this.pushBuffer = Buffer.alloc(0);
     this.pushReconnectTimeout = null;
@@ -241,7 +245,7 @@ class Botslab360 extends utils.Adapter {
       return true;
     }
     // Once running, the next poll or refresh tries again on its own.
-    if (outcome === 'retry' && this.isChina && !this.started) {
+    if (outcome === 'retry' && this.isChina && !this.deviceArray.length) {
       this.scheduleResumeRetry();
     }
     return false;
@@ -262,6 +266,9 @@ class Botslab360 extends utils.Adapter {
       }
       if (this.unloaded) {
         return 'stop';
+      }
+      if (Date.now() < this.passwordPausedUntil) {
+        return 'retry';
       }
     }
     const backend = quc.backendFor(this.config.server);
@@ -333,8 +340,20 @@ class Botslab360 extends utils.Adapter {
     // Store first: if the sid mint fails now, the next attempt needs no password.
     if (this.isChina) {
       await this.saveSession(result);
+      // Fresh tokens: worth resuming even if the sid mint below fails.
+      this.sessionUnproven = false;
     }
-    return (await this.mintSession(result)) ? 'ok' : 'retry';
+    this.mintRefused = false;
+    if (await this.mintSession(result)) {
+      this.passwordPausedUntil = 0;
+      this.log.info('360 login successful');
+      return 'ok';
+    }
+    // Repeating the password login against a refusing server would only provoke captchas.
+    if (this.mintRefused) {
+      this.passwordPausedUntil = Date.now() + PASSWORD_PAUSE_MS;
+    }
+    return 'retry';
   }
 
   // Exchange the QUC Q/T/qid for a session id on the active backend and store the session.
@@ -349,6 +368,7 @@ class Botslab360 extends utils.Adapter {
       }
       if (mint.errno !== 0) {
         this.log.error(`Session mint was rejected (errno ${mint.errno}${mint.errmsg ? ': ' + mint.errmsg : ''})`);
+        this.mintRefused = mint.errno > 0;
         return false;
       }
       this.sessionUnproven = false;
