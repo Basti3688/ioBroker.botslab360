@@ -42,6 +42,18 @@ Status Abruf für Verbrauchsgüter und Karte muss manuell getriggert werden. Bei
 
 ## Changelog
 
+### 0.3.4
+
+- China: the login session is stored (encrypted) and resumed after a restart; new captcha image after a wrong code; request timeouts
+
+### 0.3.3
+
+- China: room cleaning waits longer for the map and asks again; single push connection drops are no longer logged as errors
+
+### 0.3.2
+
+- China: room cleaning (`remote.cleanRooms`)
+
 ### 0.3.1
 
 - (TA2k) Fix the China (360Robot) session mint (errno 100) and recognize the expired-session error so login and device polling work
