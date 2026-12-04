@@ -6,6 +6,7 @@
 
 const net = require('net');
 const utils = require('@iobroker/adapter-core');
+const crypto = require('crypto');
 const axios = require('axios').default;
 const Json2iob = require('json2iob');
 const quc = require('./lib/quc');
@@ -23,6 +24,15 @@ const PUSH_STABLE_MS = 60000;
 // Consecutive push failures before they are reported as an error, and how often afterwards.
 const PUSH_ERROR_AFTER = 3;
 const PUSH_ERROR_EVERY = 30;
+// China: a stored session is resumed after a restart. If the server cannot be reached the
+// resume is repeated with a growing delay instead of falling back to the password login,
+// because every password login may be answered with a captcha.
+const RESUME_RETRY_MS = 60000;
+const RESUME_RETRY_MAX_MS = 15 * 60000;
+// Answers without a usable errno in a row after which the password login is used again.
+const RESUME_UNCLEAR_LIMIT = 5;
+// Login errno for a wrong or expired captcha code.
+const ERRNO_CAPTCHA_WRONG = 5011;
 // v1 codes that mean the session is no longer accepted and a fresh login is required.
 const AUTH_FAILURE_CODES = [100003];
 
@@ -43,6 +53,12 @@ class Botslab360 extends utils.Adapter {
     this.device = null;
     this.pendingCaptcha = null;
     this.started = false;
+    this.discovering = false;
+    this.sessionUnproven = false;
+    this.resumeTimeout = null;
+    this.resumeDelayMs = RESUME_RETRY_MS;
+    this.resumeFailures = 0;
+    this.resumeUnclear = 0;
     this.pushClient = null;
     this.pushBuffer = Buffer.alloc(0);
     this.pushReconnectTimeout = null;
@@ -90,11 +106,14 @@ class Botslab360 extends utils.Adapter {
   // while the periodic re-login does not restart discovery.
   async startOnce() {
     if (this.started) {
+      // A resumed session may have been rejected before the devices were found.
+      if (!this.deviceArray.length) {
+        await this.discover();
+      }
       return;
     }
     this.started = true;
-    await this.getDeviceList();
-    await this.updateDevices();
+    await this.discover();
     this.updateInterval = setInterval(
       async () => {
         await this.updateDevices();
@@ -110,7 +129,25 @@ class Botslab360 extends utils.Adapter {
     );
   }
 
+  async discover() {
+    if (this.discovering) {
+      return;
+    }
+    this.discovering = true;
+    try {
+      await this.getDeviceList();
+      await this.updateDevices();
+    } finally {
+      this.discovering = false;
+    }
+  }
+
   async ensureInfoObjects() {
+    await this.setObjectNotExistsAsync('info.session', {
+      type: 'state',
+      common: { name: 'Stored login session (encrypted)', type: 'string', role: 'text', read: true, write: false },
+      native: {},
+    });
     await this.setObjectNotExistsAsync('info.deviceId', {
       type: 'state',
       common: { name: 'Persisted device fingerprint', type: 'string', role: 'text', read: true, write: false },
@@ -151,14 +188,28 @@ class Botslab360 extends utils.Adapter {
    * Log in with email/password and mint a session id. When a captcha is required the
    * image is exposed via info.captchaImage and the solved code is read back from
    * info.captchaRequest.
+   * China: without a captcha code the stored session is resumed first; the password is only
+   * used when there is none or the server rejects it.
    * @param {string} [captchaCode]
+   * @param {boolean} [usePassword] skip the stored session
    */
-  async login(captchaCode) {
+  async login(captchaCode, usePassword) {
     // A captcha is already waiting for the user; suppress automatic logins (periodic
     // refresh, auth-failure retries) that would overwrite its image and sc token.
     if (this.pendingCaptcha && !captchaCode) {
       this.log.debug('Captcha pending; deferring login until the solved code is provided');
       return false;
+    }
+    if (this.isChina && !captchaCode && !usePassword) {
+      const resumed = await this.resumeSession();
+      if (resumed === 'ok') {
+        this.setState('info.connection', true, true);
+        await this.startOnce();
+        return true;
+      }
+      if (resumed === 'later' || this.unloaded) {
+        return false;
+      }
     }
     const backend = quc.backendFor(this.config.server);
     const opts = {
@@ -216,6 +267,10 @@ class Botslab360 extends utils.Adapter {
     if (result.errno !== 0) {
       this.log.error(`360 login failed (errno ${result.errno}${result.errmsg ? ': ' + result.errmsg : ''})`);
       this.setState('info.connection', false, true);
+      if (captchaCode && result.errno === ERRNO_CAPTCHA_WRONG) {
+        // The old token is used up; without a new image only a restart would help.
+        await this.requestCaptcha(region);
+      }
       return false;
     }
 
@@ -244,12 +299,9 @@ class Botslab360 extends utils.Adapter {
         this.log.error(`Session mint was rejected (errno ${mint.errno}${mint.errmsg ? ': ' + mint.errmsg : ''})`);
         return false;
       }
-      this.session = { q: result.q, t: result.t, qid: result.qid, sid: mint.sid, pushKey: mint.pushKey };
-      if (this.unloaded) {
-        return false;
-      }
-      this.connectChinaPush();
-      return true;
+      await this.saveSession(result);
+      this.sessionUnproven = false;
+      return this.adoptChinaSession(result, mint);
     }
 
     let mint;
@@ -265,6 +317,114 @@ class Botslab360 extends utils.Adapter {
     }
     this.session = { q: result.q, t: result.t, qid: result.qid, sid: mint.sid };
     return true;
+  }
+
+  adoptChinaSession(auth, mint) {
+    this.session = { q: auth.q, t: auth.t, qid: auth.qid, sid: mint.sid, pushKey: mint.pushKey };
+    if (this.unloaded) {
+      return false;
+    }
+    this.connectChinaPush();
+    return true;
+  }
+
+  // A stored session only counts for the account it was created with.
+  accountKey() {
+    return crypto
+      .createHash('sha256')
+      .update(`${this.config.server}|${String(this.config.email).trim()}`)
+      .digest('hex');
+  }
+
+  async saveSession(auth) {
+    try {
+      const value = JSON.stringify({ account: this.accountKey(), q: auth.q, t: auth.t, qid: auth.qid });
+      await this.setStateAsync('info.session', this.encrypt(value), true);
+    } catch (error) {
+      this.log.error(`Could not store the login session: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async loadSession() {
+    try {
+      const state = await this.getStateAsync('info.session');
+      if (!state || typeof state.val !== 'string' || !state.val) {
+        return null;
+      }
+      const stored = JSON.parse(this.decrypt(state.val));
+      if (stored && stored.account === this.accountKey() && stored.q && stored.t && stored.qid) {
+        return stored;
+      }
+    } catch {
+      this.log.info('Stored login session is unreadable, using the password login');
+    }
+    return null;
+  }
+
+  /**
+   * Mint a new sid from the stored Q/T session.
+   * @returns {Promise<'ok' | 'none' | 'later'>} 'none': use the password login
+   */
+  async resumeSession() {
+    this.clearResumeRetry();
+    const stored = await this.loadSession();
+    if (!stored) {
+      return 'none';
+    }
+    let mint = null;
+    let problem = '';
+    try {
+      mint = await china.mintSid(this.requestClient, { session: stored, debug: (m) => this.log.debug(m) });
+    } catch (error) {
+      problem = this.getRequestFailure(error);
+    }
+    if (this.unloaded) {
+      return 'later';
+    }
+    if (mint && mint.errno === 0) {
+      this.resumeFailures = 0;
+      this.resumeUnclear = 0;
+      this.resumeDelayMs = RESUME_RETRY_MS;
+      this.sessionUnproven = true;
+      this.adoptChinaSession(stored, mint);
+      this.log.info('360 login resumed from the stored session');
+      return 'ok';
+    }
+    if (mint && china.isSessionExpired(mint.errno)) {
+      this.log.info('Stored login session has expired, using the password login');
+      await this.setStateAsync('info.session', '', true);
+      return 'none';
+    }
+    if (mint && mint.errno > 0) {
+      this.log.error(`Stored login session was rejected (errno ${mint.errno}${mint.errmsg ? ': ' + mint.errmsg : ''}), using the password login`);
+      return 'none';
+    }
+    if (mint) {
+      problem = mint.errmsg || 'unclear answer';
+      if (++this.resumeUnclear >= RESUME_UNCLEAR_LIMIT) {
+        this.resumeUnclear = 0;
+        return 'none';
+      }
+    }
+    if (++this.resumeFailures === 3) {
+      this.log.error(`Cannot resume the login session (${problem}), trying again later`);
+    } else {
+      this.log.debug(`Cannot resume the login session (${problem})`);
+    }
+    // Once running, the next poll or refresh tries again on its own.
+    if (!this.started) {
+      this.resumeTimeout = setTimeout(() => {
+        this.resumeTimeout = null;
+        this.login().catch((error) => this.log.error(`Login retry failed: ${error.message}`));
+      }, this.resumeDelayMs);
+      this.resumeDelayMs = Math.min(this.resumeDelayMs * 2, RESUME_RETRY_MAX_MS);
+    }
+    return 'later';
+  }
+
+  clearResumeRetry() {
+    this.resumeTimeout && clearTimeout(this.resumeTimeout);
+    this.resumeTimeout = null;
   }
 
   async requestCaptcha(region) {
@@ -299,7 +459,8 @@ class Botslab360 extends utils.Adapter {
   // Re-login on an authentication failure, then run the given retry once.
   async handleAuthFailure(retry) {
     this.log.info('Session rejected, logging in again');
-    if (await this.login()) {
+    // A resumed session that never answered a request is not worth resuming again.
+    if (await this.login(undefined, this.sessionUnproven)) {
       if (retry) {
         await retry();
       }
@@ -458,6 +619,7 @@ class Botslab360 extends utils.Adapter {
       return;
     }
 
+    this.sessionUnproven = false;
     this.log.info(`Found ${res.list.length} devices`);
     for (const device of res.list) {
       const id = String(device.sn || '').trim();
@@ -639,6 +801,8 @@ class Botslab360 extends utils.Adapter {
       }
       if (res.errno !== 0) {
         this.log.debug(`Update for ${id} returned errno ${res.errno}`);
+      } else {
+        this.sessionUnproven = false;
       }
     }
   }
@@ -821,6 +985,7 @@ class Botslab360 extends utils.Adapter {
       this.setState('info.connection', false, true);
       this.updateInterval && clearInterval(this.updateInterval);
       this.refreshTokenInterval && clearInterval(this.refreshTokenInterval);
+      this.clearResumeRetry();
       this.stopPush();
       callback();
     } catch {

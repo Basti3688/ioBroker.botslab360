@@ -1,8 +1,12 @@
 {
   "common": {
     "name": "botslab360",
-    "version": "0.3.3",
+    "version": "0.3.4",
     "news": {
+      "0.3.4": {
+        "en": "China: the login session is stored (encrypted) and resumed after a restart, so a captcha is rarely needed; a wrong captcha code fetches a new image",
+        "de": "China: Die Anmeldung wird verschlüsselt gespeichert und nach einem Neustart weiterverwendet, dadurch selten ein Captcha; bei falschem Code wird ein neues Bild geholt"
+      },
       "0.3.3": {
         "en": "China: room cleaning waits longer for the map and asks again meanwhile; single push connection drops are no longer logged as errors",
         "de": "China: Raumreinigung wartet länger auf die Karte und fragt zwischendurch erneut; einzelne Verbindungsabbrüche stehen nicht mehr als Fehler im Log"
